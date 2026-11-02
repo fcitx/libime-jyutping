@@ -60,7 +60,7 @@ getInnerSegment() {
             {"neoi", {"ne", "oi"}}, {"seoi", {"se", "oi"}},
             {"seon", {"se", "on"}}, {"zeoi", {"ze", "oi"}},
             {"zeon", {"ze", "on"}},
-        };
+    };
 
     return innerSegment;
 }

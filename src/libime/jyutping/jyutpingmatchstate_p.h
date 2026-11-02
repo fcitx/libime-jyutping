@@ -7,13 +7,23 @@
 #ifndef _LIBIME_JYUTPING_LIBIME_JYUTPING_JYUTPINGMATCHSTATE_P_H_
 #define _LIBIME_JYUTPING_LIBIME_JYUTPING_JYUTPINGMATCHSTATE_P_H_
 
+#include <boost/container_hash/hash.hpp>
+#include <cstddef>
+#include <cstdint>
 #include <fcitx-utils/macros.h>
+#include <iterator>
+#include <libime/core/languagemodel.h>
 #include <libime/core/lattice.h>
 #include <libime/core/lrucache.h>
+#include <libime/core/segmentgraph.h>
 #include <libime/jyutping/jyutpingdictionary.h>
 #include <libime/jyutping/jyutpingmatchstate.h>
 #include <memory>
+#include <string>
+#include <string_view>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace libime {
 
@@ -74,9 +84,12 @@ struct MatchedJyutpingPath {
     SegmentGraphPath path_;
 };
 
-// This need to be keep sync with JyutpingSegmentGraphPathHasher
 class JyutpingStringHasher {
 public:
+    explicit JyutpingStringHasher(const SegmentGraph &graph) : graph_(graph) {}
+
+    using is_transparent = void;
+
     size_t operator()(const std::string &s) const {
         boost::hash<char> hasher;
 
@@ -86,6 +99,108 @@ public:
         }
         return seed;
     }
+
+    std::string stringFor(const SegmentGraphPath &path) const {
+        std::string result;
+        result.reserve(path.size() + path.back()->index() -
+                       path.front()->index() + 1);
+        const auto &data = graph_.data();
+        auto iter = path.begin();
+        while (iter + 1 < path.end()) {
+            auto begin = (*iter)->index();
+            auto end = (*std::next(iter))->index();
+            iter++;
+            if (data[begin] == '\'') {
+                continue;
+            }
+            while (begin < end) {
+                result.push_back(data[begin]);
+                begin++;
+            }
+            result.push_back('|');
+        }
+        return result;
+    }
+
+    size_t operator()(const SegmentGraphPath &path) const {
+        if (path.size() <= 1) {
+            return 0;
+        }
+
+        boost::hash<char> hasher;
+        size_t seed = 0;
+        const auto &data = graph_.data();
+        auto iter = path.begin();
+        while (iter + 1 < path.end()) {
+            auto begin = (*iter)->index();
+            auto end = (*std::next(iter))->index();
+            iter++;
+            if (data[begin] == '\'') {
+                continue;
+            }
+            while (begin < end) {
+                boost::hash_combine(seed, hasher(data[begin]));
+                begin++;
+            }
+            boost::hash_combine(seed, hasher('|'));
+        }
+        return seed;
+    }
+
+private:
+    const SegmentGraph &graph_;
+};
+
+class JyutpingStringEqual {
+public:
+    explicit JyutpingStringEqual(const SegmentGraph &graph) : graph_(graph) {}
+
+    using is_transparent = void;
+
+    bool operator()(const std::string &lhs, const std::string &rhs) const {
+        return lhs == rhs;
+    }
+
+    bool operator()(const SegmentGraphPath &path, const std::string &s) const {
+        if (path.size() <= 1) {
+            return false;
+        }
+
+        auto is = s.begin();
+        const auto &data = graph_.data();
+        auto iter = path.begin();
+        while (iter + 1 < path.end() && is != s.end()) {
+            auto begin = (*iter)->index();
+            auto end = (*std::next(iter))->index();
+            iter++;
+            if (data[begin] == '\'') {
+                continue;
+            }
+            while (begin < end && is != s.end()) {
+                if (*is != data[begin]) {
+                    return false;
+                }
+                is++;
+                begin++;
+            }
+            if (begin != end) {
+                return false;
+            }
+
+            if (is == s.end() || *is != '|') {
+                return false;
+            }
+            is++;
+        }
+        return iter + 1 == path.end() && is == s.end();
+    }
+
+    bool operator()(const std::string &s, const SegmentGraphPath &path) const {
+        return (*this)(path, s);
+    }
+
+private:
+    const SegmentGraph &graph_;
 };
 
 // A list of all search paths
@@ -100,14 +215,14 @@ typedef std::unordered_map<const SegmentGraphNode *, MatchedJyutpingPaths>
 typedef std::unordered_map<
     const JyutpingTrie *,
     LRUCache<std::string, std::shared_ptr<MatchedJyutpingTrieNodes>,
-             JyutpingStringHasher>>
+             JyutpingStringHasher, JyutpingStringEqual>>
     JyutpingTrieNodeCache;
 
 // A cache for JyutpingMatchResult.
 typedef std::unordered_map<
     const JyutpingTrie *,
     LRUCache<std::string, std::vector<JyutpingMatchResult>,
-             JyutpingStringHasher>>
+             JyutpingStringHasher, JyutpingStringEqual>>
     JyutpingMatchResultCache;
 
 class JyutpingMatchStatePrivate {

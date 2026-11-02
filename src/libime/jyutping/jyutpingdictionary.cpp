@@ -8,129 +8,53 @@
 #include "jyutpingdictionary.h"
 #include "jyutpingdecoder_p.h"
 #include "jyutpingencoder.h"
+#include "jyutpingmatchstate.h"
 #include "jyutpingmatchstate_p.h"
-#include "libime/core/datrie.h"
-#include "libime/core/lattice.h"
-#include "libime/core/lrucache.h"
 #include "utils_p.h"
 #include "zstdfilter.h"
+#include <algorithm>
 #include <boost/algorithm/string.hpp>
+#include <boost/iostreams/categories.hpp>
 #include <boost/iostreams/filtering_streambuf.hpp>
 #include <boost/ptr_container/ptr_vector.hpp>
 #include <boost/unordered_map.hpp>
+#include <cassert>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <fcitx-utils/macros.h>
 #include <fstream>
 #include <iomanip>
+#include <ios>
 #include <istream>
+#include <iterator>
+#include <libime/core/datrie.h>
+#include <libime/core/dictionary.h>
+#include <libime/core/languagemodel.h>
+#include <libime/core/lattice.h>
+#include <libime/core/lrucache.h>
+#include <libime/core/segmentgraph.h>
+#include <libime/core/triedictionary.h>
+#include <list>
+#include <memory>
+#include <ostream>
 #include <queue>
 #include <stdexcept>
+#include <string>
 #include <string_view>
+#include <tuple>
+#include <unordered_set>
 #include <utility>
+#include <vector>
 
-namespace libime {
-namespace jyutping {
+namespace libime::jyutping {
 
-static const float fuzzyCost = std::log10(0.5f);
-static const float invalidJyutpingCost = -100.0f;
+static const float fuzzyCost = std::log10(0.5F);
+static const float invalidJyutpingCost = -100.0F;
 static const char jyutpingHanziSep = '\x01';
 
 static constexpr uint32_t jyutpingBinaryFormatMagic = 0x000fc733;
 static constexpr uint32_t jyutpingBinaryFormatVersion = 0x2;
-
-struct JyutpingSegmentGraphPathHasher {
-    JyutpingSegmentGraphPathHasher(const SegmentGraph &graph) : graph_(graph) {}
-
-    // Generate a "|" separated raw jyutping string from given path, skip all
-    // separator.
-    std::string pathToJyutpings(const SegmentGraphPath &path) const {
-        std::string result;
-        result.reserve(path.size() + path.back()->index() -
-                       path.front()->index() + 1);
-        const auto &data = graph_.data();
-        auto iter = path.begin();
-        while (iter + 1 < path.end()) {
-            auto begin = (*iter)->index();
-            auto end = (*std::next(iter))->index();
-            iter++;
-            if (data[begin] == '\'') {
-                continue;
-            }
-            while (begin < end) {
-                result.push_back(data[begin]);
-                begin++;
-            }
-            result.push_back('|');
-        }
-        return result;
-    }
-
-    // Generate hash for path but avoid allocate the string.
-    size_t operator()(const SegmentGraphPath &path) const {
-        if (path.size() <= 1) {
-            return 0;
-        }
-        boost::hash<char> hasher;
-
-        size_t seed = 0;
-        const auto &data = graph_.data();
-        auto iter = path.begin();
-        while (iter + 1 < path.end()) {
-            auto begin = (*iter)->index();
-            auto end = (*std::next(iter))->index();
-            iter++;
-            if (data[begin] == '\'') {
-                continue;
-            }
-            while (begin < end) {
-                boost::hash_combine(seed, hasher(data[begin]));
-                begin++;
-            }
-            boost::hash_combine(seed, hasher('|'));
-        }
-        return seed;
-    }
-
-    // Check equality of jyutping string and the path. The string s should be
-    // equal to pathToJyutpings(path), but this function just try to avoid
-    // allocate a string for comparisin.
-    bool operator()(const SegmentGraphPath &path, const std::string &s) const {
-        if (path.size() <= 1) {
-            return false;
-        }
-        auto is = s.begin();
-        const auto &data = graph_.data();
-        auto iter = path.begin();
-        while (iter + 1 < path.end() && is != s.end()) {
-            auto begin = (*iter)->index();
-            auto end = (*std::next(iter))->index();
-            iter++;
-            if (data[begin] == '\'') {
-                continue;
-            }
-            while (begin < end && is != s.end()) {
-                if (*is != data[begin]) {
-                    return false;
-                }
-                is++;
-                begin++;
-            }
-            if (begin != end) {
-                return false;
-            }
-
-            if (is == s.end() || *is != '|') {
-                return false;
-            }
-            is++;
-        }
-        return iter + 1 == path.end() && is == s.end();
-    }
-
-private:
-    const SegmentGraph &graph_;
-};
 
 struct SegmentGraphNodeGreater {
     bool operator()(const SegmentGraphNode *lhs,
@@ -146,7 +70,7 @@ const SegmentGraphNode *prevIsSeparator(const SegmentGraph &graph,
     if (node.prevSize() == 1) {
         auto &prev = node.prevs().front();
         auto jyutping = graph.segment(prev, node);
-        if (boost::starts_with(jyutping, "\'")) {
+        if (jyutping.starts_with("\'")) {
             return &prev;
         }
     }
@@ -174,7 +98,7 @@ public:
     FCITX_INLINE_DEFINE_DEFAULT_DTOR_AND_COPY(JyutpingMatchContext);
 
     const SegmentGraph &graph_;
-    JyutpingSegmentGraphPathHasher hasher_;
+    JyutpingStringHasher hasher_;
 
     const GraphMatchCallback &callback_;
     const std::unordered_set<const SegmentGraphNode *> &ignore_;
@@ -213,17 +137,16 @@ void JyutpingDictionaryPrivate::addEmptyMatch(
     const SegmentGraph &graph = context.graph_;
     // Create a new starting point for current node, and put it in matchResult.
     if (&currentNode != &graph.end() &&
-        !boost::starts_with(
-            graph.segment(currentNode.index(), currentNode.index() + 1),
-            "\'")) {
+        !graph.segment(currentNode.index(), currentNode.index() + 1)
+             .starts_with("\'")) {
         SegmentGraphPath vec;
-        if (auto prev = prevIsSeparator(graph, currentNode)) {
+        if (const auto *prev = prevIsSeparator(graph, currentNode)) {
             vec.push_back(prev);
         }
 
         vec.push_back(&currentNode);
         for (size_t i = 0; i < q->dictSize(); i++) {
-            auto &trie = *q->trie(i);
+            const auto &trie = *q->trie(i);
             currentMatches.emplace_back(&trie, 0, vec);
             currentMatches.back().triePositions().emplace_back(0, 0);
         }
@@ -322,12 +245,14 @@ bool JyutpingDictionaryPrivate::matchWordsForOnePath(
     assert(path.path_.size() >= 2);
     const SegmentGraphNode &prevNode = *path.path_[path.path_.size() - 2];
     if (context.matchCacheMap_) {
-        auto &matchCache = (*context.matchCacheMap_)[path.trie()];
-        auto result =
-            matchCache.find(path.path_, context.hasher_, context.hasher_);
+        auto &matchCache =
+            context.matchCacheMap_
+                ->try_emplace(path.trie(), JyutpingStringHasher(context.graph_),
+                              JyutpingStringEqual(context.graph_))
+                .first->second;
+        auto *result = matchCache.find(path.path_);
         if (!result) {
-            result =
-                matchCache.insert(context.hasher_.pathToJyutpings(path.path_));
+            result = matchCache.insert(context.hasher_.stringFor(path.path_));
             result->clear();
 
             auto &items = *result;
@@ -384,9 +309,9 @@ void JyutpingDictionaryPrivate::findMatchesBetween(
     auto jyutping = graph.segment(prevNode, currentNode);
     // If predecessor is a separator, just copy every existing match result
     // over and don't traverse on the trie.
-    if (boost::starts_with(jyutping, "\'")) {
+    if (jyutping.starts_with("\'")) {
         const auto &prevMatches = matchedPathsMap[&prevNode];
-        for (auto &match : prevMatches) {
+        for (const auto &match : prevMatches) {
             // copy the path, and append current node.
             auto path = match.path_;
             path.push_back(&currentNode);
@@ -403,20 +328,24 @@ void JyutpingDictionaryPrivate::findMatchesBetween(
     const auto syls = JyutpingEncoder::stringToSyllables(jyutping);
     const MatchedJyutpingPaths &prevMatchedPaths = matchedPathsMap[&prevNode];
     MatchedJyutpingPaths newPaths;
-    for (auto &path : prevMatchedPaths) {
+    for (const auto &path : prevMatchedPaths) {
         // Make a copy of path so we can modify based on it.
         auto segmentPath = path.path_;
         segmentPath.push_back(&currentNode);
 
         if (context.nodeCacheMap_) {
-            auto &nodeCache = (*context.nodeCacheMap_)[path.trie()];
-            auto p =
-                nodeCache.find(segmentPath, context.hasher_, context.hasher_);
+            auto &nodeCache =
+                context.nodeCacheMap_
+                    ->try_emplace(path.trie(),
+                                  JyutpingStringHasher(context.graph_),
+                                  JyutpingStringEqual(context.graph_))
+                    .first->second;
+            auto *p = nodeCache.find(segmentPath);
             std::shared_ptr<MatchedJyutpingTrieNodes> result;
             if (!p) {
                 result = std::make_shared<MatchedJyutpingTrieNodes>(
                     path.trie(), path.size() + 1);
-                nodeCache.insert(context.hasher_.pathToJyutpings(segmentPath),
+                nodeCache.insert(context.hasher_.stringFor(segmentPath),
                                  result);
                 result->triePositions_ =
                     traverseAlongPathOneStepBySyllables(path, syls);
@@ -441,14 +370,15 @@ void JyutpingDictionaryPrivate::findMatchesBetween(
         }
     }
 
-    if (!context.ignore_.count(&currentNode)) {
+    if (!context.ignore_.contains(&currentNode)) {
         // after we match current syllable, we first try to match word.
         if (!matchWords(context, newPaths)) {
             // If we failed to match any length 1 word, add a new empty word
             // to make lattice connect together.
             SegmentGraphPath vec;
             vec.reserve(3);
-            if (auto prevPrev = prevIsSeparator(context.graph_, prevNode)) {
+            if (const auto *prevPrev =
+                    prevIsSeparator(context.graph_, prevNode)) {
                 vec.push_back(prevPrev);
             }
             vec.push_back(&prevNode);
@@ -467,7 +397,7 @@ void JyutpingDictionaryPrivate::matchNode(
     const SegmentGraphNode &currentNode) const {
     auto &matchedPathsMap = *context.matchedPathsMap_;
     // Check if the node has been searched already.
-    if (matchedPathsMap.count(&currentNode)) {
+    if (matchedPathsMap.contains(&currentNode)) {
         return;
     }
     auto &currentMatches = matchedPathsMap[&currentNode];
@@ -475,7 +405,7 @@ void JyutpingDictionaryPrivate::matchNode(
     addEmptyMatch(context, currentNode, currentMatches);
 
     // Iterate all predecessor and search from them.
-    for (auto &prevNode : currentNode.prevs()) {
+    for (const auto &prevNode : currentNode.prevs()) {
         findMatchesBetween(context, prevNode, currentNode, currentMatches);
     }
 }
@@ -502,15 +432,15 @@ void JyutpingDictionary::matchPrefixImpl(
                             SegmentGraphNodeGreater>;
     SegmentGraphNodeQueue q;
 
-    auto &start = graph.start();
+    const auto &start = graph.start();
     q.push(&start);
 
     while (!q.empty()) {
-        auto currentNode = q.top();
+        const auto *currentNode = q.top();
         q.pop();
 
         // Push successors into the queue.
-        for (auto &node : currentNode->nexts()) {
+        for (const auto &node : currentNode->nexts()) {
             q.push(&node);
         }
 
@@ -527,7 +457,7 @@ void JyutpingDictionary::matchWords(const char *data, size_t size,
     std::list<std::pair<const JyutpingTrie *, JyutpingTrie::position_type>>
         nodes;
     for (size_t i = 0; i < dictSize(); i++) {
-        auto &trie = *this->trie(i);
+        const auto &trie = *this->trie(i);
         nodes.emplace_back(&trie, 0);
     }
     for (size_t i = 0; i <= size && nodes.size(); i++) {
@@ -713,9 +643,9 @@ void JyutpingDictionary::saveText(size_t idx, std::ostream &out) {
     std::string buf;
     std::ios state(nullptr);
     state.copyfmt(out);
-    auto &trie = *this->trie(idx);
-    trie.foreach([this, &trie, &buf, &out](float value, size_t _len,
-                                           JyutpingTrie::position_type pos) {
+    const auto &trie = *this->trie(idx);
+    trie.foreach([&trie, &buf, &out](float value, size_t _len,
+                                     JyutpingTrie::position_type pos) {
         trie.suffix(buf, _len, pos);
         auto sep = buf.find(jyutpingHanziSep);
         if (sep == std::string::npos) {
@@ -725,7 +655,7 @@ void JyutpingDictionary::saveText(size_t idx, std::ostream &out) {
         auto fullJyutping =
             JyutpingEncoder::decodeFullJyutping(ref.data(), sep);
         out << ref.substr(sep + 1) << " " << fullJyutping << " "
-            << std::setprecision(16) << value << std::endl;
+            << std::setprecision(16) << value << '\n';
         return true;
     });
     out.copyfmt(state);
@@ -739,5 +669,4 @@ void JyutpingDictionary::addWord(size_t idx, std::string_view fullJyutping,
     TrieDictionary::addWord(idx, std::string_view(result.data(), result.size()),
                             cost);
 }
-} // namespace jyutping
-} // namespace libime
+} // namespace libime::jyutping
